@@ -1,0 +1,21 @@
+{
+  "manifest_version": 2,
+  "name": "Strict Browse Companion",
+  "version": "1.0.0",
+  "description": "Closes Firefox tabs for blocked domains when Strict Browse is active.",
+  "permissions": [
+    "tabs",
+    "webNavigation",
+    "http://127.0.0.1:17543/*"
+  ],
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": true
+  },
+  "applications": {
+    "gecko": {
+      "id": "strict-browse@local",
+      "strict_min_version": "91.0"
+    }
+  }
+}

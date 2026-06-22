@@ -1,0 +1,15 @@
+[Unit]
+Description=Strict Browse DNS and firewall enforcer
+After=network-online.target systemd-resolved.service
+Wants=network-online.target
+Before=graphical.target
+
+[Service]
+Type=simple
+ExecStartPre=/opt/strict-browse/enforcer/apply.sh apply
+ExecStart=/opt/strict-browse/enforcer/run-services.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

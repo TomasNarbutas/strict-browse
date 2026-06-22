@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+*.xpi
+.DS_Store
