@@ -1,60 +1,49 @@
-# Strict Browse for Pop!_OS
+# Strict Browse v2
 
-A login gate that lets you choose **Free browsing mode** or **Strict working mode** with a whitelist or blacklist. Strict rules are enforced system-wide via DNS and firewall rules.
+Login gate + system-wide DNS/firewall enforcement for Pop!_OS.
 
-## How it works
+## Architecture
 
-1. On login, a fullscreen picker appears.
-2. **Free browsing mode** removes all restrictions.
-3. **Strict working mode** lets you configure a whitelist or blacklist, then blocks everything else (or only listed sites) at the DNS layer. Reusable **folders** (e.g. "Social media") can be created, edited, and dragged into either column.
-4. Restrictions persist across reboots until you explicitly choose **Free** at the gate.
-5. There is no in-session pause or disable — log out or reboot to open the gate again.
-6. **Cursor always stays reachable** — built-in domains (`cursor.com`, `cursor.sh`, `cursorapi.com`, etc.) are automatically allowed in both whitelist and blacklist modes.
-7. **One gate per login session** — after you choose Free or Strict, the gate cannot be reopened until you log out or reboot. Manual commands like `python3 /opt/strict-browse/gate/main.py` are blocked.
+- **Gate** (`bin/strict-browse-gate`) — GTK4 UI at login; talks to enforcer via Unix socket (no sudo).
+- **Enforcer** (`bin/strict-browse-enforcer`) — root daemon; owns config, dnsmasq, nftables, session state.
+- **Firefox extension** — reads `http://127.0.0.1:17543/config` and closes blocked tabs.
 
 ## Install
 
 ```bash
-cd ~/Projects/strict-browse
-chmod +x install.sh uninstall.sh enforcer/*.sh
+cd ~/strict-browse
+chmod +x install.sh uninstall.sh bin/*
 sudo ./install.sh
 ```
 
-Log out and back in (or reboot) to test.
+Log out and back in.
+
+## Usage
+
+- Every login: choose **Free** or **Strict** on your **primary monitor**; other monitors show plain white.
+- One choice per login session.
+- Strict mode persists across reboot until you choose **Free** at the gate.
+
+## Commands
+
+```bash
+strict-browse status          # current mode (no root)
+sudo strict-browse free         # emergency switch to free mode
+sudo strict-browse apply        # re-apply rules from config
+/opt/strict-browse/bin/strict-browse-gate   # open gate manually (once per session)
+```
 
 ## Uninstall
+
+Choose **Free** at the gate first, then:
 
 ```bash
 sudo ./uninstall.sh
 ```
 
-## Files
-
-| Path | Purpose |
-|------|---------|
-| `/opt/strict-browse/` | Application |
-| `/var/lib/strict-browse/config.json` | Persistent mode + domain list |
-| `/run/strict-browse/session.json` | Active session copy for enforcer |
-| `~/.config/autostart/strict-browse-gate.desktop` | Login gate |
-
-## Limitations
-
-- During a strict session, mode and site lists can only be changed once per login at the gate. Config is locked, gate files are unreadable, and `gate-open` / `gate-apply` refuse repeat use in the same session.
-- `sudo` or recovery mode can still bypass restrictions.
-- VPNs, Tor, or hardcoded IPs may bypass DNS filtering.
-- Whitelist mode may need extra CDN domains for complex sites (e.g. YouTube).
-- Firefox companion extension auto-closes blocked tabs; other browsers show immediate connection errors.
-
 ## Development
 
-Run unit tests:
-
 ```bash
-python3 -m unittest discover -s tests -v
-```
-
-After installing, verify the system setup:
-
-```bash
-./tests/verify_install.sh
+PYTHONPATH=. python3 -m unittest discover -s tests -v
+./tests/verify_install.sh     # after install
 ```

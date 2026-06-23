@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Strict Browse Gate
+Comment=Choose strict or free browsing (available in free mode only)
+Exec=/opt/strict-browse/bin/strict-browse-gate-open
+Icon=security-high
+Terminal=false
+Categories=Utility;Security;
+StartupNotify=true

@@ -1,15 +1,14 @@
 [Unit]
-Description=Strict Browse DNS and firewall enforcer
+Description=Strict Browse enforcer daemon
 After=network-online.target systemd-resolved.service
 Wants=network-online.target
 Before=graphical.target
 
 [Service]
 Type=simple
-ExecStartPre=/opt/strict-browse/enforcer/apply.sh apply
-ExecStart=/opt/strict-browse/enforcer/run-services.sh
+ExecStart=/usr/bin/python3 /opt/strict-browse/bin/strict-browse-enforcer
 Restart=always
-RestartSec=5
+RestartSec=3
 
 [Install]
 WantedBy=multi-user.target

@@ -2,9 +2,9 @@
 Type=Application
 Name=Strict Browse Gate
 Comment=Choose free or strict browsing mode at login
-Exec=/usr/bin/python3 /opt/strict-browse/gate/main.py
+Exec=/opt/strict-browse/bin/strict-browse-gate-launch
 Terminal=false
 X-GNOME-Autostart-enabled=true
-X-GNOME-Autostart-Phase=Initialization
-X-GNOME-Autostart-Delay=0
+X-GNOME-Autostart-Phase=Application
+X-GNOME-Autostart-Delay=1
 NoDisplay=true

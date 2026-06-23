@@ -1,0 +1,25 @@
+#!/bin/bash
+# Open the gate from the desktop shortcut (free mode only).
+set -euo pipefail
+
+INSTALL_DIR="/opt/strict-browse"
+
+allowed="$(python3 - <<'PY'
+import sys
+sys.path.insert(0, "/opt/strict-browse")
+from strict_browse.enforcer.session import can_open_gate_manually
+print("yes" if can_open_gate_manually() else "no")
+PY
+)"
+
+if [[ "${allowed}" != "yes" ]]; then
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send "Strict Browse" \
+            "The gate is only available in free mode. Restart or log out to change mode again."
+    else
+        echo "Strict Browse: gate is only available in free mode." >&2
+    fi
+    exit 1
+fi
+
+exec "${INSTALL_DIR}/bin/strict-browse-gate-launch"

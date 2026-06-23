@@ -1,0 +1,28 @@
+#!/bin/bash
+# Wait for enforcer socket, then start the GTK gate. Logs failures for debugging.
+set -euo pipefail
+
+INSTALL_DIR="/opt/strict-browse"
+LOG_DIR="${HOME}/.local/state"
+LOG_FILE="${LOG_DIR}/strict-browse-gate.log"
+SOCKET="/run/strict-browse/enforcer.sock"
+
+mkdir -p "${LOG_DIR}"
+
+exec >>"${LOG_FILE}" 2>&1
+echo "=== strict-browse-gate $(date -Is) ==="
+
+for _ in $(seq 1 60); do
+    if [[ -S "${SOCKET}" ]]; then
+        break
+    fi
+    sleep 0.5
+done
+
+if [[ ! -S "${SOCKET}" ]]; then
+    echo "ERROR: enforcer socket not available"
+    exit 1
+fi
+
+sleep 3
+exec /usr/bin/python3 "${INSTALL_DIR}/bin/strict-browse-gate"

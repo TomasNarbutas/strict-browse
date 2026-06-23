@@ -1,43 +1,44 @@
 #!/usr/bin/env bash
-# Post-install verification (run after: sudo ./install.sh)
 set -euo pipefail
 
-echo "== strict-browse post-install checks =="
+echo "== strict-browse v2 post-install checks =="
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "OK: $*"; }
 
-[[ -x /opt/strict-browse/enforcer/apply.sh ]] || fail "apply.sh not installed"
+[[ -x /opt/strict-browse/bin/strict-browse-enforcer ]] || fail "enforcer binary missing"
+[[ -x /opt/strict-browse/bin/strict-browse-gate ]] || fail "gate binary missing"
 [[ -f /etc/systemd/system/strict-browse-enforcer.service ]] || fail "systemd unit missing"
-[[ -f "${HOME}/.config/autostart/strict-browse-gate.desktop" ]] || fail "autostart desktop entry missing"
+[[ -f "${HOME}/.config/autostart/strict-browse-gate.desktop" ]] || fail "autostart missing"
 
 pass "files installed"
 
-config="$(sudo /opt/strict-browse/enforcer/apply.sh read)"
-echo "${config}" | python3 -c 'import json,sys; json.load(sys.stdin)' || fail "config.json invalid"
-pass "config readable"
-
-mode="$(echo "${config}" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("mode","free"))')"
-
 if curl -sf http://127.0.0.1:17543/config >/dev/null; then
-    pass "config server responding"
+  pass "firefox config server responding"
 else
-    fail "config server not responding on :17543"
+  fail "firefox config server not responding"
 fi
 
 if systemctl is-active --quiet strict-browse-enforcer.service; then
-    pass "enforcer service active"
+  pass "enforcer daemon active"
 else
-    fail "enforcer service not active"
+  fail "enforcer daemon not active"
 fi
 
-if [[ "${mode}" == "strict" ]]; then
-    pgrep -f "dnsmasq.*/run/strict-browse/dnsmasq.conf" >/dev/null && pass "dnsmasq running" || fail "dnsmasq not running in strict mode"
-    nft list table inet strict_browse >/dev/null 2>&1 && pass "nftables rules present" || fail "nftables table missing"
+if [[ -S /run/strict-browse/enforcer.sock ]]; then
+  pass "enforcer API socket present"
 else
-    pass "free mode — skipping dnsmasq/nftables strict checks"
+  fail "enforcer API socket missing"
+fi
+
+config="$(curl -sf http://127.0.0.1:17543/config)"
+mode="$(echo "${config}" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("mode","free"))')"
+if [[ "${mode}" == "strict" ]]; then
+  pgrep -f "dnsmasq.*/run/strict-browse/dnsmasq.conf" >/dev/null && pass "dnsmasq running" || fail "dnsmasq not running"
+  nft list table inet strict_browse >/dev/null 2>&1 && pass "nftables present" || fail "nftables missing"
+else
+  pass "free mode — skipping strict enforcement checks"
 fi
 
 echo ""
 echo "All automated post-install checks passed."
-echo "Manual: log out/in to verify gate UI; test whitelist/blacklist browsing."
