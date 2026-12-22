@@ -3,27 +3,32 @@
 from __future__ import annotations
 
 import os
-import signal
-import subprocess
 import sys
 import threading
 import time
 
 from strict_browse.common.config import read_config
-from strict_browse.common.paths import RUN_DIR
+from strict_browse.common.paths import RUN_DIR, is_laptop_profile
 from strict_browse.enforcer import apply_engine
-from strict_browse.enforcer.api import serve_api
+from strict_browse.enforcer.api import _REQUEST_LOCK, serve_api
 from strict_browse.enforcer.extension_server import extension_server_running, start_extension_server
 
 
-def _watchdog_loop(interval: int = 30) -> None:
+def _watchdog_loop(interval: int = 30, *, monitor_extension: bool = True) -> None:
     while True:
-        config = read_config()
-        if config.mode == "strict":
+        # Serialize recovery with API mode writes, including the health decision.
+        with _REQUEST_LOCK:
             if (
-                not apply_engine.dnsmasq_running()
-                or not apply_engine.nftables_present()
-                or not extension_server_running()
+                not apply_engine.is_paused()
+                and (
+                    not apply_engine.dnsmasq_running()
+                    or not apply_engine.nftables_present()
+                    or (
+                        monitor_extension
+                        and read_config().mode == "strict"
+                        and not extension_server_running()
+                    )
+                )
             ):
                 try:
                     apply_engine.apply_from_config(lock=True)
@@ -38,9 +43,13 @@ def main() -> int:
         return 1
 
     RUN_DIR.mkdir(parents=True, exist_ok=True)
+    monitor_extension = not is_laptop_profile()
     apply_engine.apply_from_config(lock=read_config().mode == "strict")
-    start_extension_server()
-    threading.Thread(target=_watchdog_loop, daemon=True).start()
+    if monitor_extension:
+        start_extension_server()
+    threading.Thread(
+        target=_watchdog_loop, kwargs={"monitor_extension": monitor_extension}, daemon=True
+    ).start()
     serve_api()
     return 0
 

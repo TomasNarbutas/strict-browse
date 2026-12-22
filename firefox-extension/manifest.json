@@ -1,20 +1,47 @@
 {
   "manifest_version": 2,
   "name": "Strict Browse Companion",
-  "version": "1.0.0",
-  "description": "Closes Firefox tabs for blocked domains when Strict Browse is active.",
+  "version": "1.1.3",
+  "description": "Browse YouTube with fail-closed, video-specific playback approval.",
   "permissions": [
     "tabs",
     "webNavigation",
+    "webRequest",
+    "webRequestBlocking",
+    "storage",
+    "<all_urls>",
+    "*://*.youtube.com/*",
+    "*://*.googlevideo.com/*",
+    "*://*.ytimg.com/*",
+    "*://*.youtube-nocookie.com/*",
     "http://127.0.0.1:17543/*"
   ],
   "background": {
-    "scripts": ["background.js"],
+    "scripts": ["youtube.js", "playback.js", "background.js"],
     "persistent": true
   },
-  "applications": {
+  "content_scripts": [
+    {
+      "matches": ["*://discord.com/*"],
+      "css": ["content.css"],
+      "js": ["content.js"],
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["*://*.youtube.com/*", "*://*.youtube-nocookie.com/*"],
+      "js": ["youtube.js", "youtube-content.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ],
+  "browser_specific_settings": {
     "gecko": {
       "id": "strict-browse@local",
+      "data_collection_permissions": {
+        "required": [
+          "none"
+        ]
+      },
       "strict_min_version": "91.0"
     }
   }

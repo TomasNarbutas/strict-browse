@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -13,6 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from strict_browse.common.config import BrowseConfig, read_config
 from strict_browse.enforcer import apply_engine
 from strict_browse.enforcer.api import request
+from strict_browse.enforcer.session import GateError
+from strict_browse.gate.client import GateClient, RetryAfter
 
 
 def main() -> int:
@@ -21,7 +24,8 @@ def main() -> int:
 
     sub.add_parser("status", help="Show current mode and domain list")
     apply_parser = sub.add_parser("apply", help="Re-apply rules from saved config (root)")
-    free_parser = sub.add_parser("free", help="Switch to free mode (root, emergency)")
+    sub.add_parser("unpause", help="Restore enforcement from saved config (root)")
+    free_parser = sub.add_parser("free", help="Switch to free mode through the enforcer's 60s gate (root)")
     strict_parser = sub.add_parser("strict", help="Switch to strict mode from JSON file (root)")
 
     args = parser.parse_args()
@@ -44,9 +48,25 @@ def main() -> int:
     if args.command == "apply":
         apply_engine.apply_from_config(lock=read_config().mode == "strict")
         return 0
-    if args.command == "free":
-        apply_engine.apply_free()
+    if args.command == "unpause":
+        apply_engine.unpause()
+        apply_engine.apply_from_config(lock=read_config().mode == "strict")
+        print("Enforcement restored.")
         return 0
+    if args.command == "free":
+        client = GateClient()
+        try:
+            client.open()
+            while True:
+                try:
+                    client.apply_free()
+                    return 0
+                except RetryAfter as exc:
+                    print(f"Free mode available in {exc.seconds}s; Ctrl-C cancels.", flush=True)
+                    time.sleep(exc.seconds)
+        except (GateError, OSError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
     if args.command == "strict":
         print("Use the login gate to configure strict mode.", file=sys.stderr)
         return 1

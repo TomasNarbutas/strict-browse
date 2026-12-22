@@ -77,10 +77,15 @@ def _create_layout(app: Gtk.Application, gate_window: Gtk.Window, overlays: list
     return overlays
 
 
-def _refresh_layout(gate_window: Gtk.Window, overlays: list[Gtk.Window]) -> None:
+def _refresh_layout(app: Gtk.Application, gate_window: Gtk.Window, overlays: list[Gtk.Window]) -> None:
     monitors = gdk_monitors()
     if not monitors:
         return
+    needed = len(monitors) - 1
+    while len(overlays) > needed:
+        overlays.pop().close()
+    while len(overlays) < needed:
+        overlays.append(_make_overlay(app, monitors[len(overlays) + 1]))
     for overlay, monitor in zip(overlays, monitors[1:]):
         fullscreen_on_monitor(overlay, monitor)
     fullscreen_on_monitor(gate_window, monitors[0])
@@ -92,7 +97,7 @@ def setup_multi_monitor_gate(app: Gtk.Application, gate_window: Gtk.Window) -> l
     overlays = _create_layout(app, gate_window, [])
 
     def retry(_user_data: object | None = None) -> bool:
-        _refresh_layout(gate_window, overlays)
+        _refresh_layout(app, gate_window, overlays)
         return False
 
     for delay_ms in (250, 500, 1000, 2000, 3000):

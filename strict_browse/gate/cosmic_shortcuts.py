@@ -31,6 +31,12 @@ GATE_DISABLE_ENTRIES = """(
     modifiers: [
         Super,
     ],
+    key: "q",
+): Disable,
+(
+    modifiers: [
+        Super,
+    ],
     key: "w",
 ): Disable,
 (
@@ -48,12 +54,10 @@ def cosmic_available() -> bool:
 
 def _wrap_custom_entries(body: str) -> str:
     body = body.strip()
+    if body.startswith("{") and body.endswith("}"):
+        body = body[1:-1].strip()
+    body = body.removesuffix(",").rstrip()
     if not body:
-        return "{\n" + GATE_DISABLE_ENTRIES + "\n}\n"
-    if body.startswith("{"):
-        inner = body.rstrip().removesuffix("}").strip()
-        if inner:
-            return "{\n" + inner + ",\n" + GATE_DISABLE_ENTRIES + "\n}\n"
         return "{\n" + GATE_DISABLE_ENTRIES + "\n}\n"
     return "{\n" + body + ",\n" + GATE_DISABLE_ENTRIES + "\n}\n"
 
@@ -63,8 +67,12 @@ def install() -> bool:
         return False
     CUSTOM_FILE.parent.mkdir(parents=True, exist_ok=True)
     BACKUP_FILE.parent.mkdir(parents=True, exist_ok=True)
-    original = CUSTOM_FILE.read_text() if CUSTOM_FILE.is_file() else ""
-    BACKUP_FILE.write_text(original)
+    if BACKUP_FILE.is_file():
+        # A previous gate run died without restoring; the backup is the only clean copy.
+        original = BACKUP_FILE.read_text()
+    else:
+        original = CUSTOM_FILE.read_text() if CUSTOM_FILE.is_file() else ""
+        BACKUP_FILE.write_text(original)
     CUSTOM_FILE.write_text(_wrap_custom_entries(original))
     return True
 

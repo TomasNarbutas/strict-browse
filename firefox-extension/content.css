@@ -1,0 +1,3 @@
+nav[class*="guilds"] {
+  display: none !important;
+}

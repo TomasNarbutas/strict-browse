@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Youtube whitelist
+Comment=View saved YouTube videos and remove entries
+Exec=/opt/strict-browse/bin/strict-browse-gate-launch --youtube-list
+Icon=video-x-generic
+Terminal=false
+Categories=Utility;Security;
+StartupNotify=true

@@ -3,20 +3,29 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from datetime import datetime
+import re
+import subprocess
+import sys
+import threading
+
 import gi
 
 gi.require_version("Adw", "1")
 gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
-from gi.repository import Adw, Gdk, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, GLib, Gtk  # noqa: E402
 
-from strict_browse.common.config import BrowseConfig, simple_block_config
+from strict_browse.common.config import BrowseConfig, simple_block_config, youtube_whitelist_config
 from strict_browse.common.domains import normalize_domain_list
 from strict_browse.common.folders import load_folders, new_folder, remove_folder, save_folders, upsert_folder
-from strict_browse.gate.client import GateClient
+from strict_browse.common.paths import is_laptop_profile
+from strict_browse.gate.client import GateClient, RetryAfter
 from strict_browse.gate.cosmic_shortcuts import install as install_cosmic_shortcuts
 from strict_browse.gate.cosmic_shortcuts import restore as restore_cosmic_shortcuts
 from strict_browse.gate.monitors import setup_multi_monitor_gate
+from strict_browse.enforcer.api import request
 from strict_browse.enforcer.session import GateError
 
 
@@ -28,14 +37,23 @@ window.overlay { background-color: white; }
 .panel-title { font-size: 18px; font-weight: bold; padding: 8px; }
 .panel-inactive { opacity: 0.55; }
 .continue-btn { background-color: #b8e6b8; font-weight: bold; }
+.lockdown-title { font-size: 48px; font-weight: bold; letter-spacing: 4px; }
+.lockdown-countdown { font-size: 28px; }
+.danger-btn { background-color: #e6b8b8; }
 """
 
 
 class FolderDialog(Adw.Window):
-    def __init__(self, parent: Gtk.Window, folder: dict | None = None) -> None:
+    def __init__(
+        self,
+        parent: Gtk.Window,
+        folder: dict | None = None,
+        on_done: Callable[["FolderDialog"], None] | None = None,
+    ) -> None:
         super().__init__(transient_for=parent, modal=True, title="Folder")
         self.set_default_size(440, 420)
         self.result: dict | None = None
+        self._on_done = on_done
         self._domain_entries: list[Gtk.Entry] = []
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
@@ -95,6 +113,8 @@ class FolderDialog(Adw.Window):
             self._alert("One or more domains are invalid.")
             return
         self.result = {"name": name, "domains": domains}
+        if self._on_done is not None:
+            self._on_done(self)
         self.close()
 
     def _alert(self, message: str) -> None:
@@ -102,18 +122,27 @@ class FolderDialog(Adw.Window):
         dialog.add_response("ok", "OK")
         dialog.set_default_response("ok")
         dialog.set_close_response("ok")
+        dialog.connect("response", lambda *_: dialog.destroy())
         dialog.present()
 
 
 class GateApp(Adw.Application):
-    def __init__(self) -> None:
-        super().__init__(application_id="com.strictbrowse.gate")
+    def __init__(self, *, removal_only: bool = False) -> None:
+        app_id = "com.strictbrowse.youtube-list" if removal_only else "com.strictbrowse.gate"
+        super().__init__(application_id=app_id)
         self.client = GateClient()
         self.overlays: list[Gtk.Window] = []
         self._list_type = "whitelist"
         self._wl_entries: list[Gtk.Entry] = []
         self._bl_entries: list[Gtk.Entry] = []
         self._folders: list[dict] = load_folders()
+        self._free_timer_id: int | None = None
+        self._free_countdown_label: Gtk.Label | None = None
+        self._lockdown_timer_id: int | None = None
+        self._lockdown_countdown: Gtk.Label | None = None
+        self.lockdown_only = False
+        self.removal_only = removal_only
+        self._pending_strict: BrowseConfig | None = None
 
     def _stack_show(self, widget: Gtk.Widget, name: str) -> None:
         existing = self.stack.get_child_by_name(name)
@@ -122,7 +151,83 @@ class GateApp(Adw.Application):
         self.stack.add_named(widget, name)
         self.stack.set_visible_child_name(name)
 
+    def _show_youtube_list(self) -> None:
+        if self.get_active_window() is not None:
+            self.get_active_window().present()
+            return
+        self.window = Gtk.ApplicationWindow(
+            application=self, title="Youtube whitelist", default_width=640, default_height=480,
+        )
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(box, f"set_margin_{side}")(16)
+        box.append(Gtk.Label(label="Youtube whitelist", css_classes=["title-1"]))
+        box.append(Gtk.Label(label="Saved videos can only be removed here.", wrap=True))
+        self._youtube_rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        scrolled = Gtk.ScrolledWindow(vexpand=True)
+        scrolled.set_child(self._youtube_rows)
+        box.append(scrolled)
+        self.window.set_child(box)
+        self.window.present()
+        self._youtube_request()
+
+    def _youtube_request(self, video_id: str | None = None) -> None:
+        self._youtube_rows.set_sensitive(False)
+        def worker() -> None:
+            try:
+                if video_id is not None:
+                    removed = request("remove_youtube_whitelist", config={"video_id": video_id})
+                    if not removed.get("ok"):
+                        raise GateError(removed.get("error", "Could not remove video"))
+                response = request("list_youtube_whitelist")
+                if not response.get("ok"):
+                    raise GateError(response.get("error", "Could not load Youtube whitelist"))
+            except (GateError, OSError, ValueError) as exc:
+                GLib.idle_add(self._youtube_error, str(exc))
+                return
+            GLib.idle_add(self._render_youtube_list, response.get("videos", []))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _youtube_error(self, message: str) -> bool:
+        self._youtube_rows.set_sensitive(True)
+        self._error(message)
+        return False
+
+    def _render_youtube_list(self, videos: list[dict[str, str]]) -> bool:
+        child = self._youtube_rows.get_first_child()
+        while child is not None:
+            following = child.get_next_sibling()
+            self._youtube_rows.remove(child)
+            child = following
+        for video in videos:
+            video_id = video.get("video_id", "")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+                continue
+            title = video.get("title") or video_id
+            url = f"https://www.youtube.com/watch?v={video_id}"
+            row = Gtk.Box(spacing=12)
+            details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True)
+            details.append(Gtk.Label(label=title, wrap=True, selectable=True, xalign=0))
+            details.append(Gtk.LinkButton(uri=url, label=url, halign=Gtk.Align.START))
+            row.append(details)
+            remove = Gtk.Button(label="Remove", valign=Gtk.Align.CENTER)
+            remove.set_tooltip_text(f"Remove {title}")
+            remove.update_property([Gtk.AccessibleProperty.LABEL], [f"Remove {title}"])
+            remove.connect("clicked", lambda *_args, key=video_id: self._youtube_request(key))
+            row.append(remove)
+            self._youtube_rows.append(row)
+        if self._youtube_rows.get_first_child() is None:
+            self._youtube_rows.append(Gtk.Label(label="No saved videos."))
+        self._youtube_rows.set_sensitive(True)
+        return False
+
     def do_activate(self) -> None:
+        if self.removal_only:
+            if is_laptop_profile():
+                self.quit()
+                return
+            self._show_youtube_list()
+            return
         installed_shortcuts = install_cosmic_shortcuts()
         try:
             self._do_activate_impl()
@@ -160,12 +265,31 @@ class GateApp(Adw.Application):
         window.set_child(root)
 
         try:
-            self.client.open()
-        except GateError as exc:
-            self._error(str(exc))
-            return
+            lockdown = self.client.get_lockdown()
+        except GateError:
+            lockdown = {"active": False}
 
-        self._show_mode_picker()
+        if lockdown.get("active"):
+            try:
+                self.client.open_lockdown()
+            except GateError as exc:
+                self._error(str(exc))
+                return
+            self._show_lockdown_screen()
+        elif self.lockdown_only:
+            try:
+                self.client.open_lockdown()
+            except GateError as exc:
+                self._error(str(exc))
+                return
+            self._show_lockdown_setup()
+        else:
+            try:
+                self.client.open()
+            except GateError as exc:
+                self._error(str(exc))
+                return
+            self._show_mode_picker()
         self.overlays = setup_multi_monitor_gate(self, window)
 
     def _show_mode_picker(self) -> None:
@@ -179,12 +303,23 @@ class GateApp(Adw.Application):
         strict_btn = Gtk.Button(label="Strict working mode")
         strict_btn.set_size_request(320, 56)
         strict_btn.connect("clicked", lambda *_: self._show_strict_config())
-        simple_btn = Gtk.Button(label="Simple block")
-        simple_btn.set_size_request(320, 56)
-        simple_btn.connect("clicked", self._on_simple_block)
+        lockdown_btn = Gtk.Button(label="LOCKDOWN")
+        lockdown_btn.set_size_request(320, 56)
+        lockdown_btn.add_css_class("danger-btn")
+        lockdown_btn.connect("clicked", lambda *_: self._show_lockdown_setup())
         box.append(free_btn)
         box.append(strict_btn)
-        box.append(simple_btn)
+        if not is_laptop_profile():
+            simple_btn = Gtk.Button(label="Simple block")
+            simple_btn.set_size_request(320, 56)
+            simple_btn.connect("clicked", self._on_simple_block)
+            curation_btn = Gtk.Button(label="Youtube whitelist")
+            curation_btn.set_size_request(320, 56)
+            curation_btn.set_tooltip_text("Curate saved YouTube videos without playback; baseline blocks stay active.")
+            curation_btn.connect("clicked", self._on_youtube_whitelist)
+            box.append(simple_btn)
+            box.append(curation_btn)
+        box.append(lockdown_btn)
         self._stack_show(box, "mode-picker")
 
     def _show_strict_config(self) -> None:
@@ -225,6 +360,17 @@ class GateApp(Adw.Application):
         columns.append(folder_panel)
         root.append(columns)
 
+        protections = Gtk.Box(spacing=16)
+        self.youtube_protection = Gtk.CheckButton(label="Youtube protection", active=True)
+        self.family_dns = Gtk.CheckButton(label="Family DNS", active=True)
+        protections.append(self.youtube_protection)
+        protections.append(self.family_dns)
+        root.append(protections)
+        root.append(Gtk.Label(
+            label="Extra restrictions apply immediately. Removing baseline blocks or unchecking a protection takes 60 seconds.",
+            wrap=True,
+        ))
+
         footer = Gtk.Box(spacing=12)
         back = Gtk.Button(label="← Back")
         back.connect("clicked", lambda *_: self._show_mode_picker())
@@ -239,6 +385,8 @@ class GateApp(Adw.Application):
         root.append(footer)
 
         self._stack_show(root, "strict-config")
+        for domain in normalize_domain_list(simple_block_config().domains):
+            self._add_domain_row("blacklist", domain)
         self._select_list("whitelist")
         self._ensure_entry_row("whitelist")
 
@@ -299,13 +447,18 @@ class GateApp(Adw.Application):
             name_btn = Gtk.Button(label=folder.get("name", "Folder"))
             name_btn.set_hexpand(True)
             name_btn.connect("clicked", lambda *_f, f=folder: self._add_folder_domains(f))
-            remove_btn = Gtk.Button(label="×")
+            remove_btn = Gtk.Button(label="Remove")
+            remove_btn.set_tooltip_text(f"Remove folder {folder.get('name', 'Folder')}")
             remove_btn.connect("clicked", lambda *_f, f=folder: self._remove_folder(f))
             top.append(name_btn)
             top.append(remove_btn)
             row.append(top)
             count = len(folder.get("domains", []))
             row.append(Gtk.Label(label=f"{count} site(s)", halign=Gtk.Align.START))
+            row.append(Gtk.Label(
+                label=", ".join(normalize_domain_list(folder.get("domains", []))),
+                halign=Gtk.Align.START, wrap=True, selectable=True,
+            ))
             self.folder_box.append(row)
 
     def _add_folder_domains(self, folder: dict) -> None:
@@ -318,8 +471,7 @@ class GateApp(Adw.Application):
             existing.add(domain.lower())
 
     def _create_folder(self, *_args) -> None:
-        dialog = FolderDialog(self.window)
-        dialog.connect("destroy", lambda *_: self._after_folder_dialog(dialog))
+        dialog = FolderDialog(self.window, on_done=self._after_folder_dialog)
         dialog.present()
 
     def _after_folder_dialog(self, dialog: FolderDialog) -> None:
@@ -357,23 +509,105 @@ class GateApp(Adw.Application):
     def _add_domain_row(self, list_type: str, value: str = "") -> None:
         list_box, entries = self._entries_for(list_type)
         entry = Gtk.Entry(text=value)
+        entry.set_editable(not self.removal_only)
         focus_ctl = Gtk.EventControllerFocus()
         focus_ctl.connect("enter", lambda *_e, lt=list_type: self._select_list(lt))
         entry.add_controller(focus_ctl)
-        list_box.append(entry)
+        row = Gtk.Box(spacing=6)
+        entry.set_hexpand(True)
+        row.append(entry)
+        remove = Gtk.Button(label="Remove")
+        remove.set_tooltip_text(f"Remove {value or 'domain'}")
+        def remove_entry(*_args) -> None:
+            entries.remove(entry)
+            list_box.remove(row)
+        remove.connect("clicked", remove_entry)
+        row.append(remove)
+        list_box.append(row)
         entries.append(entry)
 
     def _on_free(self, *_args) -> None:
+        self._pending_strict = None
+        self._finish_free_mode()
+
+    def _free_countdown_message(self, seconds: int) -> str:
+        unit = "second" if seconds == 1 else "seconds"
+        if self._pending_strict is not None:
+            return f"Reduced restrictions apply in {seconds} {unit}…"
+        return f"Free browsing starts in {seconds} {unit}…"
+
+    def _show_free_countdown(self, seconds: int) -> None:
+        self._cancel_free_timer()
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        box.set_valign(Gtk.Align.CENTER)
+        box.set_halign(Gtk.Align.CENTER)
+
+        self._free_countdown_label = Gtk.Label(label=self._free_countdown_message(seconds))
+        nevermind = Gtk.Button(label="Nevermind")
+        nevermind.set_size_request(320, 56)
+        nevermind.connect("clicked", self._on_free_nevermind)
+        box.append(self._free_countdown_label)
+        box.append(nevermind)
+        self._stack_show(box, "free-countdown")
+
+        self._free_timer_id = GLib.timeout_add_seconds(1, self._on_free_tick)
+
+    def _on_free_tick(self) -> bool:
+        try:
+            if self._pending_strict is not None:
+                self.client.apply_strict(self._pending_strict)
+            else:
+                self.client.apply_free()
+        except RetryAfter as exc:
+            if self._free_countdown_label is not None:
+                self._free_countdown_label.set_text(self._free_countdown_message(exc.seconds))
+            return True
+        except GateError as exc:
+            self._on_free_nevermind()
+            self._error(str(exc))
+            return False
+        self._quit()
+        return False
+
+    def _on_free_nevermind(self, *_args) -> None:
+        self._cancel_free_timer()
+        self._free_countdown_label = None
+        if self._pending_strict is not None:
+            self._pending_strict = None
+            self.stack.set_visible_child_name("strict-config")
+        else:
+            self._show_mode_picker()
+
+    def _cancel_free_timer(self) -> None:
+        if self._free_timer_id is not None:
+            GLib.source_remove(self._free_timer_id)
+            self._free_timer_id = None
+
+    def _finish_free_mode(self) -> None:
         try:
             self.client.apply_free()
+        except RetryAfter as exc:
+            self._show_free_countdown(exc.seconds)
+            return
         except GateError as exc:
             self._error(str(exc))
             return
         self._quit()
 
     def _on_simple_block(self, *_args) -> None:
+        self._apply_strict_config(simple_block_config())
+
+    def _on_youtube_whitelist(self, *_args) -> None:
+        self._apply_strict_config(youtube_whitelist_config())
+
+    def _apply_strict_config(self, config: BrowseConfig) -> None:
         try:
-            self.client.apply_strict(simple_block_config())
+            self.client.apply_strict(config)
+        except RetryAfter as exc:
+            self._pending_strict = config
+            self._show_free_countdown(exc.seconds)
+            return
         except GateError as exc:
             self._error(str(exc))
             return
@@ -383,19 +617,157 @@ class GateApp(Adw.Application):
         entries = self._wl_entries if self._list_type == "whitelist" else self._bl_entries
         raw = [e.get_text() for e in entries if e.get_text().strip()]
         domains = normalize_domain_list(raw)
-        if not domains:
+        if not domains and self._list_type == "whitelist":
             self._error("Add at least one valid domain (e.g. google.com).")
             return
         if len(domains) != len([r for r in raw if r.strip()]):
             self._error("One or more entries are not valid domains.")
             return
-        config = BrowseConfig(mode="strict", list_type=self._list_type, domains=domains)
+        config = BrowseConfig(
+            mode="strict", list_type=self._list_type, domains=domains,
+            youtube_protection=self.youtube_protection.get_active(),
+            family_dns=self.family_dns.get_active(),
+        )
+        self._apply_strict_config(config)
+
+    def _show_lockdown_setup(self) -> None:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        box.set_valign(Gtk.Align.CENTER)
+        box.set_halign(Gtk.Align.CENTER)
+
+        box.append(Gtk.Label(label="Lockdown until"))
+
+        date_box = Gtk.Box(spacing=8)
+        self._lockdown_date = Gtk.Entry()
+        self._lockdown_date.set_placeholder_text("YYYY/MM/DD")
+        self._lockdown_date.set_width_chars(12)
+        self._lockdown_time = Gtk.Entry()
+        self._lockdown_time.set_placeholder_text("HH:MM")
+        self._lockdown_time.set_width_chars(8)
+        self._lockdown_date.connect("changed", self._update_lockdown_remaining)
+        self._lockdown_time.connect("changed", self._update_lockdown_remaining)
+        date_box.append(self._lockdown_date)
+        date_box.append(self._lockdown_time)
+        box.append(date_box)
+
+        self._lockdown_remaining = Gtk.Label(label="Enter a valid future date and time")
+        box.append(self._lockdown_remaining)
+
+        footer = Gtk.Box(spacing=12)
+        back = Gtk.Button(label="← Back")
+        back.connect("clicked", self._on_lockdown_back)
+        cont = Gtk.Button(label="CONTINUE →")
+        cont.add_css_class("danger-btn")
+        cont.connect("clicked", self._on_lockdown_continue)
+        footer.append(back)
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        footer.append(spacer)
+        footer.append(cont)
+        box.append(footer)
+
+        self._stack_show(box, "lockdown-setup")
+
+    def _on_lockdown_back(self, *_args) -> None:
+        if self.lockdown_only:
+            self._quit()
+        else:
+            self._show_mode_picker()
+
+    def _lockdown_target(self) -> datetime | None:
         try:
-            self.client.apply_strict(config)
+            target = datetime.strptime(
+                f"{self._lockdown_date.get_text().strip()} {self._lockdown_time.get_text().strip()}",
+                "%Y/%m/%d %H:%M",
+            )
+        except ValueError:
+            return None
+        if target <= datetime.now():
+            return None
+        return target
+
+    def _update_lockdown_remaining(self, *_args) -> None:
+        target = self._lockdown_target()
+        if target is None:
+            self._lockdown_remaining.set_text("Enter a valid future date and time")
+            return
+        seconds = (target - datetime.now()).total_seconds()
+        hours, rem = divmod(seconds, 3600)
+        minutes = rem / 60
+        self._lockdown_remaining.set_text(f"Locked for {int(hours)} hours {int(minutes)} minutes")
+
+    def _on_lockdown_continue(self, *_args) -> None:
+        target = self._lockdown_target()
+        if target is None:
+            self._error("Enter a valid future date and time (YYYY/MM/DD HH:MM).")
+            return
+        try:
+            self.client.apply_lockdown(target.isoformat())
         except GateError as exc:
             self._error(str(exc))
             return
-        self._quit()
+        self._show_lockdown_screen()
+
+    def _show_lockdown_screen(self) -> None:
+        self._cancel_lockdown_timer()
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24)
+        box.set_valign(Gtk.Align.CENTER)
+        box.set_halign(Gtk.Align.CENTER)
+
+        title = Gtk.Label(label="LOCKDOWN")
+        title.add_css_class("lockdown-title")
+        self._lockdown_countdown = Gtk.Label(label="")
+        self._lockdown_countdown.add_css_class("lockdown-countdown")
+
+        poweroff = Gtk.Button(label="Turn off computer")
+        poweroff.set_size_request(320, 56)
+        poweroff.connect("clicked", self._on_poweroff)
+
+        box.append(title)
+        box.append(self._lockdown_countdown)
+        box.append(Gtk.Label(label=""))
+        box.append(poweroff)
+        self._stack_show(box, "lockdown")
+
+        self._on_lockdown_tick()
+        self._lockdown_timer_id = GLib.timeout_add_seconds(1, self._on_lockdown_tick)
+
+    def _on_lockdown_tick(self, *_args) -> bool:
+        try:
+            state = self.client.get_lockdown()
+        except GateError:
+            return True
+        if not state.get("active"):
+            self._cancel_lockdown_timer()
+            try:
+                self.client.release_lockdown()
+            except GateError:
+                pass
+            try:
+                self.client.open()
+            except GateError:
+                pass
+            self._show_mode_picker()
+            return False
+        if self._lockdown_countdown is not None:
+            self._lockdown_countdown.set_text(self._format_remaining(state["remaining"]))
+        return True
+
+    def _format_remaining(self, seconds: int) -> str:
+        days, seconds = divmod(seconds, 86400)
+        hours, seconds = divmod(seconds, 3600)
+        minutes, secs = divmod(seconds, 60)
+        prefix = f"{days}d " if days else ""
+        return f"{prefix}{hours}h {minutes}m {secs}s remaining"
+
+    def _on_poweroff(self, *_args) -> None:
+        subprocess.run(["systemctl", "poweroff"], check=False)
+
+    def _cancel_lockdown_timer(self) -> None:
+        if self._lockdown_timer_id is not None:
+            GLib.source_remove(self._lockdown_timer_id)
+            self._lockdown_timer_id = None
 
     def _error(self, message: str) -> None:
         dialog = Adw.MessageDialog(heading="Error", body=message, transient_for=self.window)
@@ -405,6 +777,8 @@ class GateApp(Adw.Application):
         dialog.present()
 
     def _quit(self) -> None:
+        self._cancel_free_timer()
+        self._cancel_lockdown_timer()
         restore_cosmic_shortcuts()
         for overlay in self.overlays:
             overlay.close()
@@ -413,7 +787,8 @@ class GateApp(Adw.Application):
 
 
 def main() -> int:
-    app = GateApp()
+    app = GateApp(removal_only="--youtube-list" in sys.argv)
+    app.lockdown_only = "--lockdown" in sys.argv
     app.run()
     return 0
 

@@ -13,12 +13,6 @@ pass() { echo "OK: $*"; }
 
 pass "files installed"
 
-if curl -sf http://127.0.0.1:17543/config >/dev/null; then
-  pass "firefox config server responding"
-else
-  fail "firefox config server not responding"
-fi
-
 if systemctl is-active --quiet strict-browse-enforcer.service; then
   pass "enforcer daemon active"
 else
@@ -31,7 +25,15 @@ else
   fail "enforcer API socket missing"
 fi
 
-config="$(curl -sf http://127.0.0.1:17543/config)"
+if [[ -e /opt/strict-browse/laptop-profile ]]; then
+  listeners="$(ss -H -ltn 'sport = :17543')" || fail "could not check port 17543"
+  [[ -z "${listeners}" ]] || fail "unexpected TCP listener on port 17543 in laptop profile"
+  pass "YouTube config listener absent in laptop profile"
+  config="$(strict-browse status)" || fail "strict-browse status failed"
+else
+  config="$(curl -sf http://127.0.0.1:17543/config)" || fail "YouTube config listener not responding"
+  pass "YouTube config listener responding"
+fi
 mode="$(echo "${config}" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("mode","free"))')"
 if [[ "${mode}" == "strict" ]]; then
   pgrep -f "dnsmasq.*/run/strict-browse/dnsmasq.conf" >/dev/null && pass "dnsmasq running" || fail "dnsmasq not running"

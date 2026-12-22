@@ -25,4 +25,4 @@ if [[ ! -S "${SOCKET}" ]]; then
 fi
 
 sleep 3
-exec /usr/bin/python3 "${INSTALL_DIR}/bin/strict-browse-gate"
+exec /usr/bin/python3 "${INSTALL_DIR}/bin/strict-browse-gate" "$@"

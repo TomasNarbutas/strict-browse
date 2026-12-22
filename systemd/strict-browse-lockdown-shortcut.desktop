@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Lockdown
+Comment=Lock the computer until a chosen time (available in any mode)
+Exec=/opt/strict-browse/bin/strict-browse-gate-launch --lockdown
+Icon=system-lock-screen
+Terminal=false
+Categories=Utility;Security;
+StartupNotify=true

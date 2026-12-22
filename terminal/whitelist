@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+exec python3 - "$@" <<'PY'
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+
+def log(*parts):
+    if os.environ.get('WL_DEBUG'):
+        with open('/tmp/whitelist-debug.log', 'a', encoding='utf-8') as fh:
+            fh.write(' '.join(str(part) for part in parts) + '\n')
+
+def get(path: str):
+    with urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('YTS_PORT', '17543') + path, timeout=5) as response:
+        return json.load(response)
+
+def clean(value) -> str:
+    return ''.join(' ' if ord(c) < 32 or ord(c) == 127 else c for c in str(value if value is not None else 'NA'))
+
+def fmt(value: str) -> str:
+    if not value.isascii() or not value.isdigit():
+        return value or 'NA'
+    n = int(value)
+    for scale, suffix in ((10**9, 'B'), (10**6, 'M'), (10**3, 'K')):
+        if n >= scale:
+            return f'{n / scale:.1f}{suffix}'
+    return value
+
+def can_play(config) -> bool:
+    return (isinstance(config, dict) and config.get('youtube_curation') is False
+            and config.get('youtube_playback') is True
+            and (config.get('mode') in ('simple', 'free') or config.get('youtube_mode') == 'simple'))
+
+def play_url(video_id: str) -> None:
+    log('mpv-spawn id=', video_id)
+    subprocess.run(['mpv', 'https://www.youtube.com/watch?v=' + video_id], check=False)
+
+try:
+    # This program arrives via a bash heredoc, which leaves stdin exhausted:
+    # without this, input() can never read the terminal (silent instant exit).
+    sys.stdin = open('/dev/tty')
+except OSError:
+    pass
+
+cli = sys.argv[1:]
+if any(arg in ('-h', '--help') for arg in cli):
+    print('Usage: whitelist [--list] [<video-id-or-url>]')
+    sys.exit(0)
+list_only = '--list' in cli
+target = None
+for token in cli:
+    if token.startswith('-'):
+        continue
+    found = re.search(r'(?:[?&]v=|youtu\.be/|/(?:shorts|embed|live)/)([A-Za-z0-9_-]{11})', token)
+    if found:
+        target = found.group(1)
+        break
+    if re.fullmatch(r'[A-Za-z0-9_-]{11}', token):
+        target = token
+        break
+
+try:
+    records = get('/youtube/list')
+    if isinstance(records, dict):
+        records = records.get('videos')
+    if not isinstance(records, list):
+        raise ValueError('invalid whitelist response')
+    rows = []
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError('invalid whitelist record')
+        video_id = record.get('videoId', '')
+        if not isinstance(video_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
+            continue
+        title, channel, duration, views = (clean(record.get(key, 'NA')) for key in ('title', 'channel', 'duration', 'views'))
+        display = f'{duration:<8}  {fmt(views):<7}  {channel[:20]:<20}  {title[:60]}'
+        rows.append('\t'.join((display, video_id, title, channel, duration, views)))
+    log('records=', len(records) if isinstance(records, list) else type(records), 'rows=', len(rows))
+    if not rows:
+        print('Youtube whitelist is empty (adds last until reboot; add videos with yts in Youtube-whitelist mode).')
+        sys.exit(0)
+    if list_only:
+        print('TIME      VIEWS    CHANNEL               TITLE')
+        for row in rows:
+            print(row.split('\t')[0])
+        sys.exit(0)
+    if target is not None:
+        if not any(row.split('\t')[1] == target for row in rows):
+            print('whitelist: video is not in the Youtube whitelist', file=sys.stderr)
+            sys.exit(1)
+        config = get('/config')
+        if can_play(config):
+            play_url(target)
+        else:
+            print('switch to Simple Block to watch')
+        sys.exit(0)
+    while True:
+        # Refetch every loop so removals elsewhere show up immediately.
+        records = get('/youtube/list')
+        if isinstance(records, dict):
+            records = records.get('videos')
+        if not isinstance(records, list):
+            raise ValueError('invalid whitelist response')
+        rows = []
+        for record in records:
+            if not isinstance(record, dict):
+                raise ValueError('invalid whitelist record')
+            video_id = record.get('videoId', '')
+            if not isinstance(video_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
+                continue
+            title, channel, duration, views = (clean(record.get(key, 'NA')) for key in ('title', 'channel', 'duration', 'views'))
+            display = f'{duration:<8}  {fmt(views):<7}  {channel[:20]:<20}  {title[:60]}'
+            rows.append('\t'.join((display, video_id, title, channel, duration, views)))
+        log('rows=', len(rows))
+        if not rows:
+            print('Youtube whitelist is empty (adds last until reboot; add videos with yts in Youtube-whitelist mode).')
+            break
+        print('    TIME      VIEWS    CHANNEL               TITLE')
+        for number, row in enumerate(rows, 1):
+            print(f'{number:>3}  {row.split(chr(9))[0]}')
+        try:
+            choice = input('number to play (Enter quits)> ').strip()
+        except EOFError:
+            break
+        log('choice=', repr(choice))
+        if not choice:
+            break
+        if not choice.isdigit() or not 1 <= int(choice) <= len(rows):
+            print(f'enter a number 1-{len(rows)}')
+            continue
+        selected = rows[int(choice) - 1]
+        # Recheck immediately before playback: the mode may change while choosing.
+        config = get('/config')
+        if not isinstance(config, dict):
+            raise ValueError('invalid config response')
+        if config.get('youtube_curation') is True:
+            print('switch to Simple Block to watch')
+        elif can_play(config):
+            play_url(selected.split('\t')[1])
+        else:
+            print('switch to Simple Block to watch')
+except (OSError, ValueError) as error:
+    print('whitelist: ' + str(error), file=sys.stderr)
+    sys.exit(1)
+PY

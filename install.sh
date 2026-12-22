@@ -6,8 +6,12 @@ INSTALL_DIR="/opt/strict-browse"
 STATE_DIR="/var/lib/strict-browse"
 USER_NAME="${SUDO_USER:-${USER}}"
 USER_HOME="$(getent passwd "${USER_NAME}" | cut -d: -f6)"
-AUTOSTART_DIR="${USER_HOME}/.config/autostart"
-POLICY_DIR="/usr/lib/firefox/distribution"
+LAPTOP=0
+case "$#:${1-}" in
+  0:) ;;
+  1:--laptop) LAPTOP=1 ;;
+  *) echo "Usage: sudo ./install.sh [--laptop]" >&2; exit 2 ;;
+esac
 
 REQUIRED_PACKAGES=(
   python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1
@@ -15,20 +19,23 @@ REQUIRED_PACKAGES=(
 )
 
 if [[ "${EUID}" -ne 0 ]]; then
-  echo "Run with sudo: sudo ./install.sh" >&2
+  echo "Run with sudo: sudo ./install.sh [--laptop]" >&2
   exit 1
 fi
+[[ -n "${USER_HOME}" ]] || { echo "Cannot locate home for ${USER_NAME}." >&2; exit 1; }
 
 cleanup_legacy() {
-  systemctl disable --now strict-browse-enforcer.service 2>/dev/null || true
-  rm -f /etc/sudoers.d/strict-browse /etc/sudoers.d/zz-strict-browse-tamper
-  rm -f /etc/polkit-1/rules.d/zz-strict-browse.rules
-  chattr -i "${STATE_DIR}/config.json" 2>/dev/null || true
-  for path in /etc/sudoers.d/zz-strict-browse-tamper \
+  if [[ -f /etc/systemd/system/strict-browse-enforcer.service ]]; then
+    systemctl stop strict-browse-enforcer.service
+  fi
+  local path
+  for path in /etc/sudoers.d/strict-browse /etc/sudoers.d/zz-strict-browse-tamper \
     /etc/polkit-1/rules.d/zz-strict-browse.rules \
     "${STATE_DIR}/config.json"; do
     chattr -i "${path}" 2>/dev/null || true
   done
+  rm -f /etc/sudoers.d/strict-browse /etc/sudoers.d/zz-strict-browse-tamper
+  rm -f /etc/polkit-1/rules.d/zz-strict-browse.rules
 }
 
 install_dependencies() {
@@ -51,23 +58,50 @@ install_dependencies() {
 }
 
 disable_system_dnsmasq() {
-  if dpkg -s dnsmasq >/dev/null 2>&1; then
-    systemctl disable --now dnsmasq.service 2>/dev/null || true
-    systemctl mask dnsmasq.service 2>/dev/null || true
+  local state active
+  state="$(systemctl is-enabled dnsmasq.service 2>/dev/null || true)"
+  [[ -n "${state}" && "${state}" != not-found ]] || return 0
+  if [[ ! -f "${STATE_DIR}/dnsmasq-original" ]]; then
+    active=no
+    if systemctl is-active --quiet dnsmasq.service; then active=yes; fi
+    if [[ "${state}" == masked* && "${active}" == yes ]]; then
+      echo "Cannot safely take over from an active, already masked dnsmasq.service." >&2
+      return 1
+    fi
+    printf '%s\n%s\n' "${state}" "${active}" > "${STATE_DIR}/dnsmasq-original"
+  fi
+  # Masking does not remove existing enablement links.
+  if [[ "${state}" != masked* ]]; then
+    systemctl mask --now dnsmasq.service
   fi
 }
 
 cleanup_legacy
 install_dependencies
+mkdir -p "${STATE_DIR}"
 disable_system_dnsmasq
+
+manifest="${STATE_DIR}/user-files-$(id -u "${USER_NAME}")"
+if (( LAPTOP )); then
+  CODE_DIR="${SCRIPT_DIR}"
+  source "${SCRIPT_DIR}/uninstall.sh"
+  remove_youtube_files
+fi
 
 echo "Installing strict-browse v2 to ${INSTALL_DIR}..."
 rm -rf "${INSTALL_DIR}"
 mkdir -p "${INSTALL_DIR}"
 cp -a "${SCRIPT_DIR}/strict_browse" "${INSTALL_DIR}/"
 cp -a "${SCRIPT_DIR}/bin" "${INSTALL_DIR}/"
-cp -a "${SCRIPT_DIR}/firefox-extension" "${INSTALL_DIR}/"
 cp -a "${SCRIPT_DIR}/systemd" "${INSTALL_DIR}/"
+if (( LAPTOP )); then
+  : > "${INSTALL_DIR}/laptop-profile"
+else
+  mkdir "${INSTALL_DIR}/terminal"
+  for helper in yts yts-add whitelist mpv; do
+    cp "${SCRIPT_DIR}/terminal/${helper}" "${INSTALL_DIR}/terminal/"
+  done
+fi
 chown -R root:root "${INSTALL_DIR}"
 chmod +x "${INSTALL_DIR}/bin/"*
 
@@ -85,33 +119,69 @@ echo "Installing systemd service..."
 cp "${INSTALL_DIR}/systemd/strict-browse-enforcer.service" /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable strict-browse-enforcer.service
-systemctl restart strict-browse-enforcer.service
+if ! systemctl restart strict-browse-enforcer.service ||
+   ! (cd "${INSTALL_DIR}" && timeout 20s python3 -) <<'PY'
+import socket
+import time
 
-echo "Installing login autostart for ${USER_NAME}..."
-mkdir -p "${AUTOSTART_DIR}"
-cp "${INSTALL_DIR}/systemd/strict-browse-gate.desktop" "${AUTOSTART_DIR}/strict-browse-gate.desktop"
-chown "${USER_NAME}:${USER_NAME}" "${AUTOSTART_DIR}/strict-browse-gate.desktop"
+from strict_browse.enforcer.api import request
 
-echo "Installing desktop shortcut for ${USER_NAME}..."
-DESKTOP_DIR="$(getent passwd "${USER_NAME}" | cut -d: -f6)/Desktop"
-APPLICATIONS_DIR="$(getent passwd "${USER_NAME}" | cut -d: -f6)/.local/share/applications"
-mkdir -p "${DESKTOP_DIR}" "${APPLICATIONS_DIR}"
-cp "${INSTALL_DIR}/systemd/strict-browse-gate-shortcut.desktop" "${DESKTOP_DIR}/Strict Browse Gate.desktop"
-cp "${INSTALL_DIR}/systemd/strict-browse-gate-shortcut.desktop" "${APPLICATIONS_DIR}/strict-browse-gate.desktop"
-chown "${USER_NAME}:${USER_NAME}" "${DESKTOP_DIR}/Strict Browse Gate.desktop" "${APPLICATIONS_DIR}/strict-browse-gate.desktop"
-chmod +x "${DESKTOP_DIR}/Strict Browse Gate.desktop" "${APPLICATIONS_DIR}/strict-browse-gate.desktop" 2>/dev/null || true
-if command -v gio >/dev/null 2>&1; then
-  sudo -u "${USER_NAME}" gio set "${DESKTOP_DIR}/Strict Browse Gate.desktop" metadata::trusted true 2>/dev/null || true
+socket.setdefaulttimeout(1)
+while True:
+    try:
+        if request("status").get("ok") is True:
+            break
+    except (OSError, ValueError):
+        pass
+    time.sleep(0.25)
+PY
+then
+  echo "Strict Browse enforcer did not become ready." >&2
+  echo "See: sudo journalctl -u strict-browse-enforcer.service -n 50" >&2
+  echo "To roll back: sudo ${INSTALL_DIR}/uninstall.sh" >&2
+  exit 1
 fi
 
-echo "Installing Firefox companion extension policy..."
-mkdir -p "${POLICY_DIR}"
-EXT_XPI="${INSTALL_DIR}/firefox-extension.xpi"
-rm -f "${EXT_XPI}"
-(cd "${INSTALL_DIR}/firefox-extension" && zip -q -r "${EXT_XPI}" .)
-python3 "${INSTALL_DIR}/strict_browse/enforcer/firefox_policy.py" "${EXT_XPI}" "${POLICY_DIR}/policies.json"
+echo "Installing user helpers and shortcuts for ${USER_NAME}..."
+touch "${manifest}"
+install_user_file() {
+  local source="$1" relative="$2" mode="$3" destination
+  destination="${USER_HOME}/${relative}"
+  if sudo -u "${USER_NAME}" bash -c '
+    set -e
+    mkdir -p -- "$(dirname -- "$2")"
+    [[ ! -e "$2" && ! -L "$2" ]]
+    set -o noclobber
+    cat -- "$1" > "$2"
+    chmod "$3" -- "$2"
+  ' bash "${INSTALL_DIR}/${source}" "${destination}" "${mode}"; then
+    local digest
+    digest="$(sha256sum -- "${INSTALL_DIR}/${source}")"
+    printf '%s %s\n' "${digest%% *}" "${relative}" >> "${manifest}"
+    if [[ "${relative}" == Desktop/* ]] && command -v gio >/dev/null 2>&1; then
+      sudo -u "${USER_NAME}" gio set "${destination}" metadata::trusted true 2>/dev/null || true
+    fi
+  else
+    echo "Skipped user file ${destination} (could not create without overwriting)." >&2
+  fi
+}
+install_user_file systemd/strict-browse-gate.desktop .config/autostart/strict-browse-gate.desktop 644
+install_user_file systemd/strict-browse-gate-shortcut.desktop 'Desktop/Strict Browse Gate.desktop' 755
+install_user_file systemd/strict-browse-gate-shortcut.desktop .local/share/applications/strict-browse-gate.desktop 755
+install_user_file systemd/strict-browse-lockdown-shortcut.desktop Desktop/Lockdown.desktop 755
+install_user_file systemd/strict-browse-lockdown-shortcut.desktop .local/share/applications/strict-browse-lockdown.desktop 755
+if (( ! LAPTOP )); then
+  install_user_file systemd/strict-browse-youtube-list.desktop 'Desktop/Youtube whitelist.desktop' 755
+  install_user_file systemd/strict-browse-youtube-list.desktop .local/share/applications/strict-browse-youtube-list.desktop 755
+  for helper in yts yts-add whitelist mpv; do
+    install_user_file "terminal/${helper}" ".local/bin/${helper}" 755
+  done
+fi
 
-ln -sf "${INSTALL_DIR}/bin/strict-browse" /usr/local/bin/strict-browse 2>/dev/null || true
+if [[ "$(readlink /usr/local/bin/strict-browse || true)" != "${INSTALL_DIR}/bin/strict-browse" ]] &&
+   ! ln -sT "${INSTALL_DIR}/bin/strict-browse" /usr/local/bin/strict-browse; then
+  echo "Warning: CLI shortcut /usr/local/bin/strict-browse was not installed; use ${INSTALL_DIR}/bin/strict-browse." >&2
+fi
 
 echo ""
 echo "Strict Browse v2 installed."

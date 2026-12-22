@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# mpv gate: PATH-shadow player enforcement for strict-browse.
+# Installed as ~/.local/bin/mpv (ahead of /usr/bin/mpv) so every YouTube
+# playback passes the session whitelist. Local files always play. There is
+# intentionally no bypass flag; remove this file to restore raw mpv.
+set -uo pipefail
+SELF_DIR="$(dirname -- "$(readlink -f -- "$0")")"
+REAL=""
+while IFS= read -r dir; do
+  [ -n "$dir" ] || continue
+  [ "$dir" = "$SELF_DIR" ] && continue
+  if [ -x "$dir/mpv" ] && [ ! -d "$dir/mpv" ]; then REAL="$dir/mpv"; break; fi
+done < <(printf '%s' "$PATH" | tr ':' '\n')
+[ -n "$REAL" ] || REAL=/usr/bin/mpv
+[ -x "$REAL" ] || { echo "mpv: real player not found" >&2; exit 1; }
+
+IDS=""
+while IFS= read -r id; do IDS+="$id"$'\n'; done < <(
+  printf '%s\n' "$@" | grep -oE '([?&]v=|youtu\.be/|/(shorts|embed|live)/)[A-Za-z0-9_-]{11}' \
+    | grep -oE '[A-Za-z0-9_-]{11}$' | sort -u)
+for arg in "$@"; do
+  case "$arg" in -*) continue;; esac
+  case "$arg" in *[!A-Za-z0-9_-]*|"") continue;; esac
+  [ ${#arg} -eq 11 ] && IDS+="$arg"$'\n'
+done
+[ -n "$IDS" ] || exec "$REAL" "$@"
+
+VERDICT=$(printf '%s' "$IDS" | YTS_PORT="${YTS_PORT:-17543}" python3 -c '
+import json, os, sys, urllib.request
+ids = sorted({line.strip() for line in sys.stdin if line.strip()})
+try:
+    with urllib.request.urlopen("http://127.0.0.1:" + os.environ.get("YTS_PORT", "17543") + "/config", timeout=5) as response:
+        config = json.load(response)
+    with urllib.request.urlopen("http://127.0.0.1:" + os.environ.get("YTS_PORT", "17543") + "/youtube/list", timeout=5) as response:
+        records = json.load(response)
+except Exception:
+    sys.exit(2)
+if not isinstance(config, dict) or not isinstance(records, list):
+    sys.exit(2)
+if config.get("youtube_curation") is True:
+    print("DENY Youtube-whitelist mode never plays (add videos, then switch to Simple Block)")
+else:
+    approved = {r.get("videoId") for r in records if isinstance(r, dict)}
+    missing = [i for i in ids if i not in approved]
+    print("ALLOW" if not missing else "DENY video " + missing[0] + " is not in the Youtube whitelist")
+')
+STATUS=$?
+if [ $STATUS -ne 0 ]; then echo "mpv: enforcer unreachable, playback denied" >&2; exit 1; fi
+case "$VERDICT" in
+  ALLOW) exec "$REAL" "$@";;
+  DENY*) echo "mpv: ${VERDICT#DENY }" >&2; exit 1;;
+  *) echo "mpv: enforcer gave an invalid verdict, playback denied" >&2; exit 1;;
+esac

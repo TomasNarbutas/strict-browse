@@ -3,28 +3,36 @@
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
-from strict_browse.common.allowlist import effective_allowlist, effective_blacklist
-from strict_browse.common.config import BrowseConfig, read_config, unlock_config, write_config
+from strict_browse.common.allowlist import effective_allowlist, effective_blacklist, expand_domain_companions
+from strict_browse.common.config import ALWAYS_BLOCK_DOMAINS, BrowseConfig, read_config, unlock_config, write_config
 from strict_browse.common.paths import (
     DNSMASQ_CONF,
     DNSMASQ_DIR,
     DNSMASQ_PID,
     LOCK_FILE,
     NFT_TABLE,
+    PAUSE_FILE,
     RESOLVED_DROPIN,
     RESOLV_OVERRIDE,
     RUN_DIR,
     SESSION_FILE,
     STATE_DIR,
     UPSTREAM_DNS,
+    UPSTREAM_DNS_SECONDARY,
 )
+from strict_browse.enforcer.firefox_policy import write_firefox_policies
 from strict_browse.enforcer.session import clear_gate_used, mark_gate_used
 
+ETC_RESOLV = Path("/etc/resolv.conf")
+RESOLVED_STUB = Path("/run/systemd/resolve/stub-resolv.conf")
+RESOLVED_UPSTREAM = Path("/run/systemd/resolve/resolv.conf")
 
 def _run(cmd: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, check=check, capture_output=True, text=True)
@@ -53,16 +61,64 @@ def clear_nftables() -> None:
     subprocess.run(["nft", "delete", "table", NFT_TABLE], check=False, capture_output=True)
 
 
+def _owns_resolver() -> bool:
+    return ETC_RESOLV.is_symlink() and Path(os.readlink(ETC_RESOLV)) == RESOLV_OVERRIDE
+
+
+def _copy_resolver(source: Path, destination: Path) -> None:
+    info = source.lstat()
+    shutil.copy2(source, destination, follow_symlinks=False)
+    os.chown(destination, info.st_uid, info.st_gid, follow_symlinks=False)
+
+
+def _save_resolver() -> None:
+    # An already-owned link without a backup denotes a legacy installation.
+    backup = STATE_DIR / "resolver-original"
+    if _owns_resolver() or backup.is_dir():
+        return
+    with tempfile.TemporaryDirectory(dir=STATE_DIR) as temporary:
+        snapshot = Path(temporary) / "snapshot"
+        snapshot.mkdir(mode=0o700)
+        if ETC_RESOLV.is_symlink() or ETC_RESOLV.is_file():
+            _copy_resolver(ETC_RESOLV, snapshot / "resolv.conf")
+        elif ETC_RESOLV.exists():
+            raise RuntimeError(f"Unsupported resolver file: {ETC_RESOLV}")
+        snapshot.rename(backup)
+
+
+def _replace_resolver(*, source: Path | None = None, target: Path | None = None) -> None:
+    with tempfile.TemporaryDirectory(dir=ETC_RESOLV.parent) as temporary:
+        replacement = Path(temporary) / "resolv.conf"
+        if source is not None:
+            _copy_resolver(source, replacement)
+        else:
+            replacement.symlink_to(target)
+        replacement.replace(ETC_RESOLV)
+
+
 def clear_resolved_override() -> None:
+    backup = STATE_DIR / "resolver-original"
+    original = backup / "resolv.conf"
+    had_dropin = RESOLVED_DROPIN.exists() or RESOLVED_DROPIN.is_symlink()
     RESOLVED_DROPIN.unlink(missing_ok=True)
+    if had_dropin or _owns_resolver() or backup.is_dir():
+        _run(["systemctl", "restart", "systemd-resolved"])
+    if _owns_resolver():
+        if original.is_symlink() and not (ETC_RESOLV.parent / os.readlink(original)).is_file():
+            raise RuntimeError(f"Original resolver target is unavailable: {os.readlink(original)}")
+        if original.is_symlink() or original.is_file():
+            _replace_resolver(source=original)
+        elif backup.is_dir():
+            ETC_RESOLV.unlink()
+        else:
+            # Legacy installs did not save the original resolver.
+            fallback = next((p for p in (RESOLVED_STUB, RESOLVED_UPSTREAM) if p.is_file()), None)
+            if fallback is None:
+                raise RuntimeError("Cannot restore legacy resolver: no systemd-resolved resolver file")
+            _replace_resolver(target=fallback)
     RESOLV_OVERRIDE.unlink(missing_ok=True)
-    stub = Path("/run/systemd/resolve/stub-resolv.conf")
-    etc_resolv = Path("/etc/resolv.conf")
-    if stub.is_file():
-        if etc_resolv.is_symlink() or etc_resolv.is_file():
-            etc_resolv.unlink(missing_ok=True)
-        etc_resolv.symlink_to(stub)
-    subprocess.run(["systemctl", "restart", "systemd-resolved"], check=False, capture_output=True)
+    if backup.is_dir():
+        shutil.rmtree(backup)
 
 
 def clear_rules() -> None:
@@ -72,6 +128,51 @@ def clear_rules() -> None:
     for child in DNSMASQ_DIR.glob("*"):
         child.unlink(missing_ok=True)
     SESSION_FILE.unlink(missing_ok=True)
+
+
+def teardown() -> None:
+    """Uninstall enforcement, failing if any owned network state remains."""
+    clear_resolved_override()
+    # Match the project config rather than trusting a potentially stale PID.
+    pattern = rf"(^|/)dnsmasq .*--conf-file={DNSMASQ_CONF}( |$)"
+    result = _run(["pkill", "-TERM", "-f", pattern], check=False)
+    if result.returncode not in (0, 1):
+        raise RuntimeError(f"Could not stop Strict Browse dnsmasq: {result.stderr}")
+    for _ in range(50):
+        result = _run(["pgrep", "-f", pattern], check=False)
+        if result.returncode == 1:
+            break
+        if result.returncode != 0:
+            raise RuntimeError(f"Could not check Strict Browse dnsmasq: {result.stderr}")
+        time.sleep(0.1)
+    else:
+        raise RuntimeError("Strict Browse dnsmasq is still running")
+    tables = _run(["nft", "list", "tables"]).stdout.splitlines()
+    if any(line.split() == ["table", *NFT_TABLE.split()] for line in tables):
+        _run(["nft", "delete", "table", *NFT_TABLE.split()])
+
+
+def is_paused() -> bool:
+    return PAUSE_FILE.is_file()
+
+
+def pause() -> None:
+    """Session pause: tear down all enforcement until reboot or unpause.
+
+    The flag lives in tmpfs, so a reboot always resumes normal enforcement.
+    Saved config is untouched, so unpause restores the previous mode.
+    """
+    ensure_dirs()
+    PAUSE_FILE.touch()
+    PAUSE_FILE.chmod(0o644)
+    stop_dnsmasq()
+    clear_nftables()
+    clear_resolved_override()
+    write_firefox_policies(read_config())
+
+
+def unpause() -> None:
+    PAUSE_FILE.unlink(missing_ok=True)
 
 
 def _write_dnsmasq_main() -> None:
@@ -93,21 +194,27 @@ def generate_dnsmasq_rules(config: BrowseConfig) -> None:
     for child in DNSMASQ_DIR.glob("*"):
         child.unlink(missing_ok=True)
     _write_dnsmasq_main()
-    if config.mode != "strict":
-        return
 
     rules_file = DNSMASQ_DIR / "rules.conf"
     lines: list[str] = []
-    if config.list_type == "whitelist":
+    if config.mode != "strict":
+        lines.append(f"server=/#/{UPSTREAM_DNS}")
+        lines.append(f"server=/#/{UPSTREAM_DNS_SECONDARY}")
+        blocked = expand_domain_companions(list(ALWAYS_BLOCK_DOMAINS))
+    elif config.list_type == "whitelist":
         for domain in effective_allowlist(config.domains):
             lines.append(f"server=/{domain}/{UPSTREAM_DNS}")
+            lines.append(f"server=/{domain}/{UPSTREAM_DNS_SECONDARY}")
         lines.append("address=/#/0.0.0.0")
         lines.append("address=/#/::")
+        blocked = effective_blacklist([])
     else:
         lines.append(f"server=/#/{UPSTREAM_DNS}")
-        for domain in effective_blacklist(config.domains):
-            lines.append(f"address=/{domain}/0.0.0.0")
-            lines.append(f"address=/{domain}/::")
+        lines.append(f"server=/#/{UPSTREAM_DNS_SECONDARY}")
+        blocked = effective_blacklist(config.domains)
+    for domain in blocked:
+        lines.append(f"address=/{domain}/0.0.0.0")
+        lines.append(f"address=/{domain}/::")
     rules_file.write_text("\n".join(lines) + "\n")
 
 
@@ -132,6 +239,7 @@ table {NFT_TABLE} {{
 
 
 def apply_resolved_override() -> None:
+    _save_resolver()
     RESOLVED_DROPIN.parent.mkdir(parents=True, exist_ok=True)
     RESOLVED_DROPIN.write_text(
         """[Resolve]
@@ -145,9 +253,8 @@ MulticastDNS=no
     subprocess.run(["systemctl", "restart", "systemd-resolved"], check=False, capture_output=True)
     time.sleep(1)
     RESOLV_OVERRIDE.write_text("nameserver 127.0.0.1\n")
-    etc_resolv = Path("/etc/resolv.conf")
-    etc_resolv.unlink(missing_ok=True)
-    etc_resolv.symlink_to(RESOLV_OVERRIDE)
+    if not _owns_resolver():
+        _replace_resolver(target=RESOLV_OVERRIDE)
     try:
         result = subprocess.run(
             ["resolvectl", "status"],
@@ -188,24 +295,29 @@ def unlock_enforcement() -> None:
 def apply_from_config(*, lock: bool = False) -> None:
     ensure_dirs()
     config = read_config()
-    if config.mode != "strict":
-        clear_rules()
-        if not lock:
-            unlock_enforcement()
-        return
     generate_dnsmasq_rules(config)
     apply_resolved_override()
     start_dnsmasq()
     apply_nftables()
-    write_config(config, lock=lock)
-    if lock:
-        lock_enforcement()
+    write_firefox_policies(config)
+    if config.mode != "strict":
+        if not lock:
+            unlock_enforcement()
+    else:
+        write_config(config, lock=lock)
+        if lock:
+            lock_enforcement()
 
 
 def apply_free() -> None:
     ensure_dirs()
-    write_config(BrowseConfig(), lock=False)
-    clear_rules()
+    config = BrowseConfig()
+    generate_dnsmasq_rules(config)
+    apply_resolved_override()
+    start_dnsmasq()
+    apply_nftables()
+    write_firefox_policies(config)
+    write_config(config, lock=False)
     unlock_enforcement()
     clear_gate_used()
 

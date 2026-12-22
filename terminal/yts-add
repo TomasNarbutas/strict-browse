@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+exec python3 - "$@" <<'PY'
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+
+try:
+    if len(sys.argv) != 2 or not re.fullmatch(r'[A-Za-z0-9_-]{11}', sys.argv[1]):
+        raise ValueError('invalid video ID')
+    video_id = sys.argv[1]
+    with open(os.environ['YTS_MENU_FILE'], encoding='utf-8', errors='replace') as menu:
+        row = next((fields for line in menu if len(fields := line.rstrip('\n').split('\t')) == 6 and fields[1] == video_id), None)
+    if row is None:
+        raise ValueError('video is not in the current menu')
+    _, _, title, channel, duration, views = row
+    payload = dict(videoId=video_id, title=title, url='https://www.youtube.com/watch?v=' + video_id,
+                   channel=channel, duration=duration, views=views)
+    request = urllib.request.Request(
+        'http://127.0.0.1:' + os.environ.get('YTS_PORT', '17543') + '/youtube/allow',
+        data=json.dumps(payload).encode(), headers={'Content-Type': 'application/json'}, method='POST')
+    with urllib.request.urlopen(request, timeout=5) as response:
+        response.read()
+except (OSError, ValueError, KeyError) as error:
+    message = 'Could not add video: ' + str(error)
+    print(message, file=sys.stderr)
+    try:
+        subprocess.run(['notify-send', 'yts', message], timeout=3, check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    sys.exit(1)
+PY

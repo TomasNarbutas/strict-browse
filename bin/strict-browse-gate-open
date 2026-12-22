@@ -1,5 +1,5 @@
 #!/bin/bash
-# Open the gate from the desktop shortcut (free mode only).
+# Reopen the picker from free mode or YouTube curation; keep existing rules.
 set -euo pipefail
 
 INSTALL_DIR="/opt/strict-browse"
@@ -15,9 +15,9 @@ PY
 if [[ "${allowed}" != "yes" ]]; then
     if command -v notify-send >/dev/null 2>&1; then
         notify-send "Strict Browse" \
-            "The gate is only available in free mode. Restart or log out to change mode again."
+            "The gate is available only in Free mode (once per login) or Youtube whitelist mode, outside Lockdown. Restart or log out to change other Strict modes."
     else
-        echo "Strict Browse: gate is only available in free mode." >&2
+        echo "Strict Browse: gate is available only in Free mode (once per login) or Youtube whitelist mode, outside Lockdown." >&2
     fi
     exit 1
 fi

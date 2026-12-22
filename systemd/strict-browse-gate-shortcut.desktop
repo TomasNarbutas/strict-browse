@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Strict Browse Gate
-Comment=Choose strict or free browsing (available in free mode only)
+Comment=Choose browsing mode from Free (once per login) or Youtube whitelist
 Exec=/opt/strict-browse/bin/strict-browse-gate-open
 Icon=security-high
 Terminal=false

@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# YouTube curation picker. Enter adds; LOAD 15 MORE appends; Esc backs out.
+set -euo pipefail
+if ! python3 - <<'PY'
+import json, os, sys, urllib.request
+try:
+    with urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('YTS_PORT', '17543') + '/config', timeout=5) as response:
+        config = json.load(response)
+    sys.exit(0 if isinstance(config, dict) and config.get('youtube_curation') is True else 1)
+except (OSError, ValueError):
+    sys.exit(1)
+PY
+then
+  echo 'yts adds videos only in Youtube-whitelist mode (use `whitelist` to watch approved videos)' >&2
+  exit 1
+fi
+TAB=$'\t'; SEP=$'\x1f'; MODE=video
+case "${1:-}" in
+  -p) MODE=playlist; shift;;
+  -c) MODE=channel; shift;;
+  -h|--help) echo 'Usage: yts [-p playlists | -c channels] <query>'; exit 0;;
+esac
+Q="${*:-}"
+[ -n "$Q" ] || { echo 'Usage: yts [-p|-c] <query>'; exit 1; }
+export YTS_MENU_FILE=/tmp/yts-menu-$$
+umask 077
+# Refuse pre-existing files/symlinks in the shared temporary directory.
+(set -o noclobber; : > "$YTS_MENU_FILE") || exit 1
+trap 'rm -f -- "$YTS_MENU_FILE"' EXIT
+export PATH="$(dirname -- "$(readlink -f -- "$0")"):$PATH"
+unset FZF_DEFAULT_OPTS FZF_DEFAULT_OPTS_FILE
+
+fmt() {
+  case "${1:-}" in ""|NA) echo NA;; *[!0-9]*) echo "$1";; *)
+    awk -v n="$1" 'BEGIN{if(n>=1e9)printf "%.1fB",n/1e9;else if(n>=1e6)printf "%.1fM",n/1e6;else if(n>=1e3)printf "%.1fK",n/1e3;else printf "%d",n}';; esac
+}
+valid_id() { [[ "${1:-}" =~ ^[A-Za-z0-9_-]{11}$ ]]; }
+selection_id() { local rest=${1#*$TAB}; printf '%s' "${rest%%$TAB*}"; }
+
+# JSON templates preserve pipes/quotes; replace control characters before making rows.
+rows() {
+  python3 -c 'import json, sys
+for line in sys.stdin:
+    values = json.loads(line)
+    print("\x1f".join("".join(" " if ord(c) < 32 or ord(c) == 127 else c for c in str(v if v is not None else "NA")) for v in values))'
+}
+VIDEO='[%(duration_string)j,%(view_count)j,%(channel)j,%(title)j,%(id)j,%(playlist_index)j]'
+video_menu() {
+  local dur views chan title id nr
+  while IFS="$SEP" read -r dur views chan title id nr; do
+    valid_id "$id" || continue
+    if [ "$chan" = NA ] && [ -n "${CHANFILL:-}" ]; then chan=$CHANFILL; fi
+    if [ "${NUMBERED:-0}" = 1 ]; then
+      printf '%-4s  %-8s  %-7s  %-18.18s  %.58s' "$nr" "$dur" "$(fmt "$views")" "$chan" "$title"
+    else
+      printf '%-8s  %-7s  %-20.20s  %.60s' "$dur" "$(fmt "$views")" "$chan" "$title"
+    fi
+    printf '\t%s\t%s\t%s\t%s\t%s\n' "$id" "$title" "$chan" "$dur" "$views"
+  done
+}
+pick() { # $1=header $2=video: only validated video IDs enter shell bindings.
+  local input args=()
+  input=$(cat)
+  printf '%s\n' "$input" > "$YTS_MENU_FILE"
+  if [ "${2:-}" = video ] && [[ "$input" != *$'\t' ]]; then
+    args+=(--bind 'enter:execute(yts-add {2} && echo "ADDED - Enter adds more, Esc goes back" || echo "ADD FAILED - Esc goes back"; sleep 2)')
+  fi
+  # fzf 0.44 cannot conditionally accept LOAD; full pages use the outer menu loop.
+  printf '%s\n' "$input" | fzf --prompt="▶ $Q " --delimiter="$TAB" --with-nth=1 \
+    --layout=reverse --no-tac --header="$1" "${args[@]}" || true
+}
+add_id() {
+  if valid_id "$1" && yts-add "$1"; then CONFIRMATION='Added - Enter adds more; Esc goes back'
+  else CONFIRMATION='Add failed - try again; Esc goes back'; fi
+}
+
+declare -A COUNT_CACHE=()
+resolve_counts() { # No user data interpolated into shell programs.
+  local kind=$1 id count url; shift
+  for id in "$@"; do
+    [ -z "${COUNT_CACHE[$kind:$id]:-}" ] || continue
+    if [ "$kind" = P ]; then
+      url="https://www.youtube.com/playlist?list=$id"
+      count=$(timeout 60 yt-dlp "$url" --flat-playlist --no-warnings --no-playlist --playlist-end 1 --print '%(playlist_count)s' 2>/dev/null | head -1) || count=NA
+    else
+      url="https://www.youtube.com/channel/$id/videos"
+      count=$(timeout 120 yt-dlp "$url" --flat-playlist --no-warnings --no-playlist --playlist-end 1001 --print '%(id)s' 2>/dev/null | wc -l) || count=NA
+      if [[ "$count" =~ ^[0-9]+$ ]] && [ "$count" -gt 1000 ]; then count=1000+; fi
+    fi
+    COUNT_CACHE[$kind:$id]=${count:-NA}
+  done
+}
+drill_videos() { # url, label, optional channel fill; NUMBERED selects playlist layout.
+  local url=$1 label=$2 CHANFILL=${3:-} n=15 menu sel id need=1 draw got input header CONFIRMATION=''
+  while true; do
+    if [ "$need" = 1 ]; then
+      draw=$(yt-dlp "$url" --flat-playlist --no-warnings --no-playlist --playlist-end "$n" --output-na-placeholder null --print "$VIDEO" | rows)
+      menu=$(video_menu <<< "$draw")
+      got=$(printf '%s\n' "$draw" | grep -c . || true); need=0
+    fi
+    [ -n "$menu" ] || { echo 'No videos found' >&2; return 0; }
+    input=$menu
+    if [ "$got" -ge "$n" ]; then
+      if [ "${NUMBERED:-0}" = 1 ]; then
+        input+=$'\n'$(printf '%-4s  %-8s  %-7s  %-18.18s  %.58s' '>>' '' '' '' 'LOAD 15 MORE')"$TAB"
+      else
+        input+=$'\n'$(printf '%-8s  %-7s  %-20.20s  %.60s' '>>' '' '' 'LOAD 15 MORE')"$TAB"
+      fi
+    fi
+    header="TIME      VIEWS    CHANNEL               TITLE   ($label)"
+    [ "${NUMBERED:-0}" != 1 ] || header="NR    TIME      VIEWS    CHANNEL             TITLE   ($label)"
+    sel=$(printf '%s\n' "$input" | pick "${CONFIRMATION:-$header}" video)
+    [ -n "$sel" ] || return 0
+    id=$(selection_id "$sel")
+    if [ -z "$id" ]; then n=$((n+15)); need=1; continue; fi
+    add_id "$id" # Also supports accepting/non-interactive fzf frontends.
+  done
+}
+drill_playlist() { local NUMBERED=1; drill_videos "https://www.youtube.com/playlist?list=$1" "$2"; }
+fetch_search() {
+  local n=$1
+  case $MODE in
+    video) yt-dlp "ytsearch$n:$Q" --flat-playlist --no-warnings --no-playlist --output-na-placeholder null --print "$VIDEO";;
+    playlist) yt-dlp "https://www.youtube.com/results?search_query=$Q&sp=EgIQAw%253D%253D" --flat-playlist --no-warnings --no-playlist --playlist-end "$n" --output-na-placeholder null --print '[%(title)j,%(channel)j,%(id)j]';;
+    channel) yt-dlp "https://www.youtube.com/results?search_query=$Q&sp=EgIQAg%253D%253D" --flat-playlist --no-warnings --no-playlist --playlist-end "$n" --output-na-placeholder null --print '[%(channel)j,%(channel_follower_count)j,%(id)j]';;
+  esac | rows
+}
+N=15; NEED_FETCH=1; CONFIRMATION=''
+while true; do
+  if [ "$NEED_FETCH" = 1 ]; then RAW=$(fetch_search "$N"); NEED_FETCH=0; fi
+  MENU=''; IDS=()
+  case $MODE in
+    video) MENU=$(video_menu <<< "$RAW"); HEADER='TIME      VIEWS    CHANNEL               TITLE';;
+    playlist)
+      while IFS="$SEP" read -r title chan id; do
+        [[ "$id" =~ ^(PL|RD)[A-Za-z0-9_-]+$ ]] && IDS+=("$id")
+      done <<< "$RAW"
+      resolve_counts P "${IDS[@]}"
+      while IFS="$SEP" read -r title chan id; do
+        [[ "$id" =~ ^(PL|RD)[A-Za-z0-9_-]+$ ]] || continue
+        MENU+=$(printf '%-6s  %-20.20s  %.62s\t%s\t%s\t%s\t\t' "${COUNT_CACHE[P:$id]:-NA}" "$chan" "$title" "$id" "$title" "$chan")$'\n'
+      done <<< "$RAW"
+      HEADER='VIDEOS  CHANNEL               PLAYLIST';;
+    channel)
+      while IFS="$SEP" read -r chan subs id; do
+        [[ "$id" =~ ^UC[A-Za-z0-9_-]+$ ]] && IDS+=("$id")
+      done <<< "$RAW"
+      resolve_counts C "${IDS[@]}"
+      while IFS="$SEP" read -r chan subs id; do
+        [[ "$id" =~ ^UC[A-Za-z0-9_-]+$ ]] || continue
+        MENU+=$(printf '%-24.24s  %-8s  %-8s\t%s\t%s\t%s\t\t' "$chan" "$(fmt "$subs")" "${COUNT_CACHE[C:$id]:-NA}" "$id" "$chan" "$chan")$'\n'
+      done <<< "$RAW"
+      HEADER='CHANNEL                   SUBS      VIDEOS';;
+  esac
+  RAWLINES=$(printf '%s\n' "$RAW" | grep -c . || true)
+  [ "$RAWLINES" -lt "$N" ] || MENU+=$'\n'$(printf '%-8s  LOAD 15 MORE' '>>')"$TAB"
+  [ -n "$MENU" ] || { echo "No results for: $Q" >&2; exit 1; }
+  SEL=$(printf '%s\n' "$MENU" | pick "${CONFIRMATION:-$HEADER}" "$MODE")
+  [ -n "$SEL" ] || exit 0
+  SELID=$(selection_id "$SEL")
+  if [ -z "$SELID" ]; then N=$((N+15)); NEED_FETCH=1; continue; fi
+  case $MODE in
+    video) add_id "$SELID";;
+    playlist|channel)
+      REST=${SEL#*$TAB}; REST=${REST#*$TAB}; NAME=${REST%%$TAB*}
+      if [ "$MODE" = playlist ]; then drill_playlist "$SELID" "$NAME"
+      else drill_videos "https://www.youtube.com/channel/$SELID/videos" "$NAME" "$NAME"; fi;;
+  esac
+done
