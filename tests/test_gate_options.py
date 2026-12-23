@@ -26,6 +26,7 @@ class PickerButton:
         self.label = label
         self.callback = None
         self.callback_args = ()
+        self.css_classes = []
 
     def set_size_request(self, *_args):
         pass
@@ -33,8 +34,8 @@ class PickerButton:
     def set_tooltip_text(self, *_args):
         pass
 
-    def add_css_class(self, *_args):
-        pass
+    def add_css_class(self, name):
+        self.css_classes.append(name)
 
     def connect(self, _signal, callback, *args):
         self.callback = callback
@@ -70,15 +71,16 @@ class ModePickerRoutingTests(unittest.TestCase):
     def test_laptop_has_only_free_strict_lockdown_and_routes_clicks(self):
         gate, buttons = self.show_picker(laptop=True)
 
-        self.assertEqual(set(buttons), {
-            "Free browsing mode", "Strict working mode", "LOCKDOWN",
-        })
+        self.assertEqual(set(buttons), {"Free browsing mode", "Simple Block", "LOCKDOWN"})
         buttons["Free browsing mode"].click()
         gate._on_free.assert_called_once()
-        buttons["Strict working mode"].click()
-        gate._show_strict_config.assert_called_once()
+        buttons["Simple Block"].click()
+        gate._on_simple_block.assert_called_once()
         buttons["LOCKDOWN"].click()
         gate._show_lockdown_setup.assert_called_once()
+        self.assertIn("mode-option", buttons["Free browsing mode"].css_classes)
+        self.assertIn("mode-option", buttons["Simple Block"].css_classes)
+        self.assertIn("mode-option", buttons["LOCKDOWN"].css_classes)
 
     def test_desktop_keeps_all_existing_choices_and_routes_clicks(self):
         gate, buttons = self.show_picker(laptop=False)
@@ -100,6 +102,16 @@ class ModePickerRoutingTests(unittest.TestCase):
 
 
 class StrictOptionsTests(unittest.TestCase):
+    def test_simple_block_retry_cancel_returns_to_picker_without_strict_page(self):
+        gate = Mock()
+        gate.stack.get_child_by_name.return_value = None
+        gate.stack.get_visible_child_name.return_value = None
+        gate._free_return_page = None
+        gate._pending_strict = simple_block_config()
+        GateApp._on_free_nevermind(gate)
+        gate._show_mode_picker.assert_called_once()
+        self.assertIsNone(gate._pending_strict)
+
     def test_youtube_whitelist_applies_without_local_countdown(self) -> None:
         gate = Mock()
         gate._apply_strict_config.side_effect = lambda config: GateApp._apply_strict_config(gate, config)

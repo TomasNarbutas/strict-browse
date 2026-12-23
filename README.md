@@ -20,13 +20,13 @@ install and uninstall on a disposable VM first.
 Run from the repository as your normal desktop user:
 
 ```bash
-sudo ./install.sh --laptop   # Free, Strict, and Lockdown; no YouTube allowlist tools
+sudo ./install.sh --laptop   # Free, Simple Block, and Lockdown
 ```
 
-Use `sudo ./install.sh` for the full profile, which also includes the
-YouTube whitelist workflow. The laptop profile does not start the YouTube
-loopback service. It does not change Strict's site filtering or Free's
-permanent Pornhub and TikTok blocks.
+Use `sudo ./install.sh` for the full profile, which also includes custom
+Strict mode and the YouTube whitelist workflow. The laptop profile does
+not start the YouTube loopback service. Free keeps the permanent Pornhub
+and TikTok blocks in both profiles.
 
 Log out and back in.
 
@@ -39,9 +39,11 @@ Repository edits do not alter the installed service or Firefox.
 
 ## Usage
 
-- At login choose **Free**, **Strict**, or **Lockdown** in the fullscreen gate.
-  A single screen shows only the gate; on a multi-monitor setup, the other
-  screens show plain white. **Strict** opens the site-list setup.
+- The laptop gate offers **Free**, **Simple Block**, and **Lockdown**.
+  Simple Block uses the built-in block list without opening the site editor.
+  The full profile also offers custom **Strict** mode and **YouTube whitelist**.
+- A single screen shows only the fullscreen gate; on a multi-monitor setup,
+  the other screens show plain white.
 - One choice per login session.
 - Strict mode persists across reboot until you choose **Free** at the gate.
 - If Firefox is already open when you change modes, fully quit and reopen it
@@ -115,12 +117,12 @@ recover the exact pre-install DNS or Firefox configuration.
 
 On a clean Pop!_OS VM, install with `--laptop`, then run
 `./tests/verify_install.sh` as your desktop user. Log in with one display
-enabled and confirm there is one fullscreen gate with only Free, Strict, and
-Lockdown. In Strict, add `youtube.com` to the blacklist and confirm Firefox
-blocks it after restarting. Log in again, choose
-Free, wait for the switch, and reopen Firefox to confirm YouTube plays. Try a
-short Lockdown and verify it rejects switching to Free until it expires. Return
-to Free, uninstall, and confirm DNS and Firefox still work after reboot.
+enabled and confirm there is one fullscreen gate with three readable buttons:
+Free, Simple Block, and Lockdown. Choose Simple Block and confirm Firefox
+blocks YouTube after restarting. Log in again, choose Free, wait for the
+switch, and reopen Firefox to confirm YouTube plays. Try a short Lockdown
+and verify it rejects switching to Free until it expires. Return to Free,
+uninstall, and confirm DNS and Firefox still work after reboot.
 
 ## Development
 

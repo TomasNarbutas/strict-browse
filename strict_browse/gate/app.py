@@ -31,7 +31,7 @@ from strict_browse.enforcer.session import GateError
 
 CSS = """
 window.gate { background-color: white; }
-.gate-root { background-color: white; }
+.gate-root { color: #17212b; background-color: white; }
 window.overlay { background-color: white; }
 .overlay-bg { background-color: white; }
 .panel-title { font-size: 18px; font-weight: bold; padding: 8px; }
@@ -40,6 +40,20 @@ window.overlay { background-color: white; }
 .lockdown-title { font-size: 48px; font-weight: bold; letter-spacing: 4px; }
 .lockdown-countdown { font-size: 28px; }
 .danger-btn { background-color: #e6b8b8; }
+.mode-option {
+  color: #17212b;
+  background-color: #e8f1fa;
+  background-image: none;
+  text-shadow: none;
+  border: 1px solid #7892aa;
+  border-radius: 12px;
+  font-weight: 700;
+}
+.mode-option:hover { color: #102033; background-color: #c9def1; }
+.mode-option:focus-visible { outline: 3px solid #1769aa; outline-offset: 3px; }
+.mode-option.danger-btn { color: #521a1a; background-color: #f2c8c8; border-color: #a64c4c; }
+.mode-option.danger-btn:hover { color: #421111; background-color: #e9aaaa; }
+.mode-option.danger-btn:focus-visible { outline-color: #a52c2c; }
 """
 
 
@@ -138,6 +152,7 @@ class GateApp(Adw.Application):
         self._folders: list[dict] = load_folders()
         self._free_timer_id: int | None = None
         self._free_countdown_label: Gtk.Label | None = None
+        self._free_return_page: str | None = None
         self._lockdown_timer_id: int | None = None
         self._lockdown_countdown: Gtk.Label | None = None
         self.lockdown_only = False
@@ -296,30 +311,33 @@ class GateApp(Adw.Application):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         box.set_valign(Gtk.Align.CENTER)
         box.set_halign(Gtk.Align.CENTER)
-
-        free_btn = Gtk.Button(label="Free browsing mode")
-        free_btn.set_size_request(320, 56)
-        free_btn.connect("clicked", self._on_free)
-        strict_btn = Gtk.Button(label="Strict working mode")
-        strict_btn.set_size_request(320, 56)
-        strict_btn.connect("clicked", lambda *_: self._show_strict_config())
-        lockdown_btn = Gtk.Button(label="LOCKDOWN")
-        lockdown_btn.set_size_request(320, 56)
-        lockdown_btn.add_css_class("danger-btn")
-        lockdown_btn.connect("clicked", lambda *_: self._show_lockdown_setup())
-        box.append(free_btn)
-        box.append(strict_btn)
-        if not is_laptop_profile():
-            simple_btn = Gtk.Button(label="Simple block")
-            simple_btn.set_size_request(320, 56)
-            simple_btn.connect("clicked", self._on_simple_block)
-            curation_btn = Gtk.Button(label="Youtube whitelist")
-            curation_btn.set_size_request(320, 56)
-            curation_btn.set_tooltip_text("Curate saved YouTube videos without playback; baseline blocks stay active.")
-            curation_btn.connect("clicked", self._on_youtube_whitelist)
-            box.append(simple_btn)
-            box.append(curation_btn)
-        box.append(lockdown_btn)
+        laptop = is_laptop_profile()
+        options = [
+            ("Free browsing mode", self._on_free, None),
+            (
+                "Simple Block" if laptop else "Strict working mode",
+                self._on_simple_block if laptop else lambda *_: self._show_strict_config(),
+                None,
+            ),
+        ]
+        if not laptop:
+            options.extend([
+                ("Simple block", self._on_simple_block, None),
+                ("Youtube whitelist", self._on_youtube_whitelist, "curation"),
+            ])
+        options.append(("LOCKDOWN", lambda *_: self._show_lockdown_setup(), "danger-btn"))
+        for label, callback, extra_class in options:
+            button = Gtk.Button(label=label)
+            button.set_size_request(320, 56)
+            button.add_css_class("mode-option")
+            if extra_class == "danger-btn":
+                button.add_css_class("danger-btn")
+            elif extra_class == "curation":
+                button.set_tooltip_text(
+                    "Curate saved YouTube videos without playback; baseline blocks stay active."
+                )
+            button.connect("clicked", callback)
+            box.append(button)
         self._stack_show(box, "mode-picker")
 
     def _show_strict_config(self) -> None:
@@ -538,6 +556,7 @@ class GateApp(Adw.Application):
 
     def _show_free_countdown(self, seconds: int) -> None:
         self._cancel_free_timer()
+        self._free_return_page = self.stack.get_visible_child_name()
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         box.set_valign(Gtk.Align.CENTER)
@@ -575,7 +594,11 @@ class GateApp(Adw.Application):
         self._free_countdown_label = None
         if self._pending_strict is not None:
             self._pending_strict = None
-            self.stack.set_visible_child_name("strict-config")
+            if self._free_return_page:
+                self.stack.set_visible_child_name(self._free_return_page)
+            else:
+                self._show_mode_picker()
+            self._free_return_page = None
         else:
             self._show_mode_picker()
 
